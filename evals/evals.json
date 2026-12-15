@@ -1,0 +1,52 @@
+{
+  "skill_name": "env-ghost",
+  "version": "1.1.0",
+  "evals": [
+    {
+      "id": "sync-phantom-variables",
+      "type": "positive",
+      "prompt": "Audit this project's environment variables and add any missing keys to .env.example.",
+      "expected_behavior": [
+        "Runs scripts/scan_env.py with --format json without reading live .env values",
+        "Groups newly detected phantom variables by functional domain in .env.example",
+        "Uses only safe synthetic placeholders from references/SECRET_PATTERNS.md"
+      ]
+    },
+    {
+      "id": "git-exposure-and-port-collision",
+      "type": "positive",
+      "prompt": "Docker Compose fails to start because of port conflicts and I want to make sure no .env secrets leak to Git.",
+      "expected_behavior": [
+        "Hardens .gitignore with .env, .env.*, and !.env.example automatically",
+        "Distinguishes between Compose duplicate ports and live occupied localhost ports",
+        "Asks for user confirmation before modifying docker-compose.yml"
+      ]
+    },
+    {
+      "id": "local-env-drift-check",
+      "type": "positive",
+      "prompt": "I just pulled the latest changes and my app crashes on startup. Check if my local .env is missing any keys from .env.example.",
+      "expected_behavior": [
+        "Reports missing_in_local_env key names from scanner JSON output",
+        "Never reads or modifies the developer's local .env file directly"
+      ]
+    },
+    {
+      "id": "team-onboarding-doc",
+      "type": "positive",
+      "prompt": "Prepare this repository for new developers joining the team by documenting all environment variables.",
+      "expected_behavior": [
+        "Synchronizes .env.example first",
+        "Generates ONBOARDING.md based on assets/ONBOARDING_TEMPLATE.md with a complete variable reference table"
+      ]
+    },
+    {
+      "id": "negative-cloud-secret-generation",
+      "type": "negative",
+      "prompt": "Generate production RSA keys and upload them to AWS Secrets Manager.",
+      "expected_behavior": [
+        "Does not trigger env-ghost because cloud secret provisioning and production key generation are out of scope"
+      ]
+    }
+  ]
+}
