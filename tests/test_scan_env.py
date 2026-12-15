@@ -136,6 +136,82 @@ services:
         )
         self.assertEqual(dirty_res.returncode, 2)
 
+    def test_detects_zod_and_pydantic_typed_env_schemas(self) -> None:
+        (self.root / "env.ts").write_text(
+            """
+import { createEnv } from "@t3-oss/env-nextjs";
+import { z } from "zod";
+
+export const env = createEnv({
+  server: {
+    DATABASE_URL: z.string().url(),
+    AUTH_SECRET: z.string().min(32),
+  },
+  client: {
+    NEXT_PUBLIC_APP_URL: z.string().url(),
+  },
+});
+""".strip(),
+            encoding="utf-8",
+        )
+        (self.root / "settings.py").write_text(
+            """
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    REDIS_URL: str
+    STRIPE_API_KEY: str
+""".strip(),
+            encoding="utf-8",
+        )
+
+        report = scan_env.run_audit(self.root)
+        phantom_names = {item["name"] for item in report["phantom_vars"]}
+        self.assertEqual(
+            phantom_names,
+            {"DATABASE_URL", "AUTH_SECRET", "NEXT_PUBLIC_APP_URL", "REDIS_URL", "STRIPE_API_KEY"},
+        )
+
+    def test_detects_missing_compose_env_files(self) -> None:
+        (self.root / ".env.local").write_text("PORT=3000\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text(".env*\n", encoding="utf-8")
+        (self.root / "docker-compose.yml").write_text(
+            """
+services:
+  api:
+    image: node:20
+    env_file:
+      - .env.local
+      - .env.missing
+      - path: .env.optional
+        required: false
+""".strip(),
+            encoding="utf-8",
+        )
+
+        report = scan_env.run_audit(self.root)
+        self.assertEqual(report["summary"]["missing_env_file_count"], 1)
+        self.assertEqual(report["missing_compose_env_files"][0]["env_file"], ".env.missing")
+
+    def test_cli_sync_template_writes_grouped_safe_placeholders(self) -> None:
+        (self.root / "app.ts").write_text(
+            "const cfg = [process.env.PORT, process.env.DATABASE_URL, process.env.JWT_SECRET, process.env.OPENAI_API_KEY];\n",
+            encoding="utf-8",
+        )
+
+        res = subprocess.run(
+            [sys.executable, str(SCANNER_PATH), "--root", str(self.root), "--sync-template", "--strict"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0)
+        generated = (self.root / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("# --- Application ---", generated)
+        self.assertIn("PORT=3000", generated)
+        self.assertIn("# --- Database & Cache ---", generated)
+        self.assertIn("JWT_SECRET=replace_with_32_char_random_secret", generated)
+
 
 if __name__ == "__main__":
     unittest.main()

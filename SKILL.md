@@ -1,22 +1,22 @@
 ---
 name: env-ghost
-description: Audits local repositories to detect phantom environment variables (referenced in source code or containers but missing from .env.example), orphan variables, missing keys in local .env files, Docker Compose host port collisions, and unignored .env files in Git. Use when the user asks to sync environment variables, audit .env files, prepare a repository for team onboarding, debug missing configuration errors, or resolve container port conflicts. Do NOT use for cloud secret vault provisioning, CI/CD deployment pipelines, or generating production cryptographic keys.
+description: Audits local repositories to detect phantom environment variables (referenced in source code, Zod/Pydantic schemas, or containers but missing from .env.example), orphan variables, missing keys in local .env files, missing Compose env_file paths, Docker Compose host port collisions, and unignored .env files in Git. Use when the user asks to sync environment variables, audit .env files, prepare a repository for team onboarding, debug missing configuration errors, or resolve container port conflicts. Do NOT use for cloud secret vault provisioning, CI/CD deployment pipelines, or generating production cryptographic keys.
 license: MIT
 compatibility: Requires Python 3.10+ (standard library only; no external packages). Optional git CLI for .gitignore verification.
 allowed-tools: Read Write Edit Grep Glob Bash(python3 *)
 metadata:
   author: Jesxs-Sky
-  version: "1.1.0"
+  version: "1.2.0"
   category: devtools-security
 ---
 
-# Env Ghost — Local Environment & Port Auditor
+# Env Ghost - Local Environment & Port Auditor
 
-Audit, synchronize, and harden local environment configurations across source code, `.env.example` templates, container definitions (`Dockerfile`, `docker-compose.yml`), and `.gitignore` without ever exposing real credentials.
+Audit, synchronize, and harden local environment configurations across source code, typed schemas, `.env.example` templates, container definitions (`Dockerfile`, `docker-compose.yml`), and `.gitignore` without ever exposing real credentials.
 
 ## Scope & Boundaries
 
-* **In Scope:** Static code scanning (JS/TS destructuring, Python, Dart, Go, Rust, PHP, Dockerfiles, and Compose), `.env.example` synchronization with safe placeholders, `.gitignore` hardening, Docker Compose and localhost port conflict detection, and developer `ONBOARDING.md` generation.
+* **In Scope:** Static code and schema scanning (JS/TS destructuring, Zod/`@t3-oss/env`, Python/`pydantic-settings`, Dart, Go, Rust, PHP, Dockerfiles, and Compose), deterministic `.env.example` synchronization with safe placeholders, `.gitignore` hardening, Docker Compose and localhost port conflict detection, and developer `ONBOARDING.md` generation.
 * **Out of Scope:** Reading or editing live `.env` secret files, rotating keys in external providers (AWS, Vercel, GitHub), or modifying running containers/processes.
 
 ## Non-Negotiable Security Rules
@@ -28,9 +28,9 @@ Audit, synchronize, and harden local environment configurations across source co
 
 | Action Type | Allowed Behavior | Examples |
 | :--- | :--- | :--- |
-| **Safe Additive Fixes** | Apply automatically | Appending missing keys to `.env.example`, creating `.env.example`, adding `.env` rules to `.gitignore` |
+| **Safe Additive Fixes** | Apply automatically | Appending missing keys to `.env.example` (`--sync-template`), creating `.env.example`, adding `.env` rules to `.gitignore` |
 | **Confirmation Required** | Propose diff and wait for approval | Changing host ports in `docker-compose.yml`, deleting `orphan_vars` from `.env.example`, overwriting an existing `ONBOARDING.md` |
-| **Strictly Manual (User Only)** | Report key names only; never edit | Adding keys to local `.env`, running `git rm --cached`, stopping live local processes occupying a port |
+| **Strictly Manual (User Only)** | Report key names only; never edit | Adding keys to local `.env`, creating missing local `.env.*` files referenced by Compose `env_file:`, running `git rm --cached`, stopping live processes |
 
 ## Execution Workflow
 
@@ -49,19 +49,20 @@ python3 "<SKILL_DIR>/scripts/scan_env.py" --root "<TARGET_ROOT>" --check-live-po
 
 Parse the JSON output and classify every finding by severity before making edits:
 
-1. **CRITICAL — Git Exposure (`git_exposure`):** Live `.env*` files on disk that are not excluded by `.gitignore` or are actively tracked in the Git index (`tracked_in_git: true`).
-2. **HIGH — Leaked Template Defaults (`leaked_defaults`):** Values inside `.env.example` matching real API key signatures, high-entropy secrets, or database URIs containing non-placeholder passwords.
-3. **MEDIUM — Port Collisions (`port_conflicts`, `live_ports_in_use`) & Phantom Variables (`phantom_vars`):**
+1. **CRITICAL - Git Exposure (`git_exposure`):** Live `.env*` files on disk that are not excluded by `.gitignore` or are actively tracked in the Git index (`tracked_in_git: true`).
+2. **HIGH - Leaked Template Defaults (`leaked_defaults`):** Values inside `.env.example` matching real API key signatures, high-entropy secrets, or database URIs containing non-placeholder passwords.
+3. **MEDIUM - Container & Schema Drift (`port_conflicts`, `live_ports_in_use`, `missing_compose_env_files`, `phantom_vars`):**
    * `port_conflicts`: Duplicate host ports mapped across `docker-compose.yml` services.
    * `live_ports_in_use`: Compose host ports currently bound by an active process on `127.0.0.1`.
-   * `phantom_vars`: Environment keys referenced in source code or container files that are missing from `.env.example`.
-4. **LOW — Local Drift (`missing_in_local_env`) & Orphan Variables (`orphan_vars`):**
+   * `missing_compose_env_files`: Required `env_file` entries in `docker-compose.yml` missing on disk.
+   * `phantom_vars`: Environment keys referenced in source code, Zod/Pydantic schemas, or container files that are missing from `.env.example`.
+4. **LOW - Local Drift (`missing_in_local_env`) & Orphan Variables (`orphan_vars`):**
    * `missing_in_local_env`: Keys documented in `.env.example` that are missing from the developer's local `.env` file.
    * `orphan_vars`: Keys present in `.env.example` with zero references across the codebase or container files.
 
 ### Phase 3: Context-Aware Remediation
 
-Read `references/SECRET_PATTERNS.md` to map each variable name to its inferred data type and safe placeholder, then execute fixes in strict order:
+Read `references/SECRET_PATTERNS.md` if custom formatting is needed, then execute fixes in strict order:
 
 1. **Harden `.gitignore` (if `git_exposure` count is greater than 0):**
    * Check `.gitignore` first to avoid duplicate lines.
@@ -70,12 +71,16 @@ Read `references/SECRET_PATTERNS.md` to map each variable name to its inferred d
 2. **Redact Unsafe Template Defaults (if `leaked_defaults` count is greater than 0):**
    * Replace any flagged real-looking value in `.env.example` with its corresponding safe placeholder from `references/SECRET_PATTERNS.md`.
 3. **Synchronize `.env.example` (if `phantom_vars` count is greater than 0 or `template_exists` is `false`):**
-   * Preserve all existing keys, ordering, and comments in `.env.example`.
-   * Group newly added variables under clear domain headers (`# --- Application ---`, `# --- Database & Cache ---`, `# --- Authentication & Security ---`, `# --- External Services ---`) with a concise inline comment describing expected format.
-4. **Handle Port Collisions, Local Drift & Orphans:**
+   * Run the scanner's deterministic template sync to append all grouped phantom variables with safe synthetic placeholders:
+
+```bash
+python3 "<SKILL_DIR>/scripts/scan_env.py" --root "<TARGET_ROOT>" --sync-template --format json
+```
+
+4. **Handle Port Collisions, Missing Compose `env_file`, Local Drift & Orphans:**
    * **`port_conflicts` (Confirmation Gate):** Suggest the next available sequential host port (e.g., `3000` -> `3001`, `5432` -> `5433`) and ask for approval before editing `docker-compose.yml`.
    * **`live_ports_in_use` (Advisory Only):** Inform the user which local port is already occupied so they can stop the conflicting process or request a Compose port remap. Do NOT edit `docker-compose.yml` automatically.
-   * **`missing_in_local_env` (Manual Action):** List the key names missing from `.env` so the user can copy them from `.env.example` and fill in their real local values.
+   * **`missing_compose_env_files` & `missing_in_local_env` (Manual Action):** List the missing `.env` files or key names so the user can copy them from `.env.example` and populate real local values safely.
    * **`orphan_vars` (Confirmation Gate):** List the unused keys and ask whether to delete them or keep them as reserved variables.
 5. **Generate Onboarding Guide (Optional):**
    * Only when the user asks to prepare the project for collaborators or onboarding, read `assets/ONBOARDING_TEMPLATE.md` and write `ONBOARDING.md` with the complete variable reference table.
@@ -99,11 +104,11 @@ Present the final outcome using this exact structure (write all prose and explan
 - [List synced variables, hardened `.gitignore` rules, or redacted defaults]
 
 #### Pending Confirmation / Manual Action
-- [List Compose port conflicts, live occupied ports, missing local `.env` keys, orphan variables awaiting approval, or Git cache warnings — omit section if none]
+- [List Compose port conflicts, live occupied ports, missing env_file paths, missing local `.env` keys, orphan variables awaiting approval, or Git cache warnings - omit section if none]
 ```
 
 ## Edge Cases
 
-* **No `.env.example` exists:** Create `.env.example` from scratch using all detected `phantom_vars` organized by functional domain.
+* **No `.env.example` exists:** `--sync-template` creates `.env.example` from scratch using all detected `phantom_vars` organized by functional domain.
 * **Custom project configuration (`.envghost.json`):** Respect optional `.envghost.json` overrides (`template_file`, `ignore_vars`, `ignore_paths`) if present in the target repository.
 * **Monorepo structure:** If multiple `.env.example` files exist across sub-packages (`apps/*`, `services/*`), run the scanner per package rather than merging unrelated variables into the root template.
