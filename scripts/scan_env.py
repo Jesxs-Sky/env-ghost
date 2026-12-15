@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +28,7 @@ IGNORED_DIRS = {
     ".idea",
     ".vscode",
     "coverage",
+    "tests",
 }
 
 SOURCE_EXTENSIONS = {
@@ -59,6 +62,8 @@ SYSTEM_VARS_ALLOWLIST = {
     "LC_ALL",
     "CI",
     "HOSTNAME",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
 }
 
 CODE_ENV_PATTERNS = [
@@ -68,9 +73,22 @@ CODE_ENV_PATTERNS = [
     re.compile(r"\bos\.getenv\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]"),
     re.compile(r"\bos\.environ\.get\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]"),
     re.compile(r"\bos\.environ\[\s*['\"]([A-Z][A-Z0-9_]*)['\"]\s*\]"),
+    re.compile(r"\b(?:os\.)?Getenv\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]"),
+    re.compile(r"\b(?:os\.)?LookupEnv\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]"),
+    re.compile(r"\b(?:std::)?env::var\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]"),
     re.compile(r"\bPlatform\.environment\[\s*['\"]([A-Z][A-Z0-9_]*)['\"]\s*\]"),
     re.compile(r"\bString\.fromEnvironment\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]"),
+    re.compile(r"\$_ENV\[['\"]([A-Z][A-Z0-9_]*)['\"]\]"),
+    re.compile(r"\bgetenv\(\s*['\"]([A-Z][A-Z0-9_]*)['\"]\s*\)"),
 ]
+
+JS_DESTRUCTURE_PATTERN = re.compile(
+    r"\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*(?:process|import\.meta)\.env\b"
+)
+
+DOCKERFILE_DIRECTIVE_PATTERN = re.compile(
+    r"^\s*(?:ARG|ENV)\s+([A-Z][A-Z0-9_]*)(?:=|\s|$)"
+)
 
 INTERPOLATION_PATTERN = re.compile(r"\$\{([A-Z][A-Z0-9_]*)(?:[:?\-+][^}]*)?\}")
 
@@ -87,7 +105,20 @@ SAFE_PLACEHOLDER_HINTS = (
     "***",
     "todo",
     "replace_me",
+    "replace_with",
     "secret_here",
+)
+
+SENSITIVE_KEY_HINTS = (
+    "SECRET",
+    "KEY",
+    "TOKEN",
+    "PASS",
+    "PWD",
+    "AUTH",
+    "CREDENTIAL",
+    "PRIVATE",
+    "SALT",
 )
 
 SUSPICIOUS_SECRET_PATTERNS = [
@@ -107,14 +138,47 @@ URI_CREDENTIALS_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+HEX_SECRET_PATTERN = re.compile(r"^[0-9a-fA-F]{32,}$")
 
-def is_ignored_path(path: Path, root: Path) -> bool:
-    """Return True if any path segment relative to root belongs to IGNORED_DIRS."""
+
+def shannon_entropy(value: str) -> float:
+    """Calculate Shannon entropy in bits per character."""
+    if not value:
+        return 0.0
+    length = len(value)
+    counts: dict[str, int] = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum((count / length) * math.log2(count / length) for count in counts.values())
+
+
+def load_project_config(root: Path) -> dict[str, Any]:
+    """Load optional .envghost.json configuration from project root."""
+    config_path = root / ".envghost.json"
+    default_config: dict[str, Any] = {
+        "template_file": ".env.example",
+        "ignore_vars": [],
+        "ignore_paths": [],
+    }
+    if not config_path.is_file():
+        return default_config
+    try:
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            default_config.update(loaded)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return default_config
+
+
+def is_ignored_path(path: Path, root: Path, extra_ignored: set[str] | None = None) -> bool:
+    """Return True if any path segment relative to root is ignored."""
     try:
         rel_parts = path.relative_to(root).parts
     except ValueError:
         return True
-    return any(part in IGNORED_DIRS for part in rel_parts)
+    ignored = IGNORED_DIRS | (extra_ignored or set())
+    return any(part in ignored for part in rel_parts)
 
 
 def parse_env_template(template_path: Path) -> dict[str, str]:
@@ -149,12 +213,87 @@ def parse_env_template(template_path: Path) -> dict[str, str]:
     return entries
 
 
-def scan_code_references(root: Path) -> dict[str, list[str]]:
+def parse_env_keys_only(env_path: Path) -> set[str]:
+    """Extract ONLY key names from a live .env file; never retain values."""
+    keys: set[str] = set()
+    if not env_path.is_file():
+        return keys
+
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key = line.split("=", 1)[0].strip()
+        if re.match(r"^[A-Z][A-Z0-9_]*$", key):
+            keys.add(key)
+
+    return keys
+
+
+def _extract_js_destructured_keys(text: str) -> set[str]:
+    """Extract environment variable names from JS/TS destructuring assignments."""
+    keys: set[str] = set()
+    for match in JS_DESTRUCTURE_PATTERN.finditer(text):
+        body = match.group(1)
+        for item in body.split(","):
+            token = item.strip()
+            if not token:
+                continue
+            token = token.split(":", 1)[0].split("=", 1)[0].strip()
+            if re.match(r"^[A-Z][A-Z0-9_]*$", token):
+                keys.add(token)
+    return keys
+
+
+def _extract_compose_env_keys(lines: list[str]) -> dict[str, list[int]]:
+    """Extract environment keys declared under Docker Compose environment blocks."""
+    found: dict[str, list[int]] = {}
+    in_env_block = False
+    env_indent = 0
+
+    for idx, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if stripped.startswith("environment:"):
+            in_env_block = True
+            env_indent = indent
+            continue
+
+        if in_env_block:
+            if indent <= env_indent and not stripped.startswith("-"):
+                in_env_block = False
+                continue
+
+            if stripped.startswith("-"):
+                item = stripped[1:].strip().strip("\"'")
+                key = item.split("=", 1)[0].strip()
+                if re.match(r"^[A-Z][A-Z0-9_]*$", key):
+                    found.setdefault(key, []).append(idx)
+            elif ":" in stripped:
+                key = stripped.split(":", 1)[0].strip()
+                if re.match(r"^[A-Z][A-Z0-9_]*$", key):
+                    found.setdefault(key, []).append(idx)
+
+    return found
+
+
+def scan_code_references(
+    root: Path,
+    allowlist: set[str],
+    extra_ignored_paths: set[str],
+) -> dict[str, list[str]]:
     """Scan source and container files for environment variable references."""
     refs: dict[str, list[str]] = {}
 
     for file_path in sorted(root.rglob("*")):
-        if not file_path.is_file() or is_ignored_path(file_path, root):
+        if not file_path.is_file() or is_ignored_path(file_path, root, extra_ignored_paths):
             continue
 
         name_lower = file_path.name.lower()
@@ -167,9 +306,28 @@ def scan_code_references(root: Path) -> dict[str, list[str]]:
 
         rel_str = file_path.relative_to(root).as_posix()
         try:
-            lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+
+        lines = raw_text.splitlines()
+
+        if suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
+            for key in _extract_js_destructured_keys(raw_text):
+                if key not in allowlist:
+                    refs.setdefault(key, [])
+                    loc = f"{rel_str}:destructure"
+                    if loc not in refs[key]:
+                        refs[key].append(loc)
+
+        if is_compose:
+            for key, line_nums in _extract_compose_env_keys(lines).items():
+                if key not in allowlist:
+                    refs.setdefault(key, [])
+                    for ln in line_nums:
+                        loc = f"{rel_str}:{ln}"
+                        if loc not in refs[key]:
+                            refs[key].append(loc)
 
         for line_num, line in enumerate(lines, start=1):
             found_keys: set[str] = set()
@@ -178,11 +336,14 @@ def scan_code_references(root: Path) -> dict[str, list[str]]:
                 for pattern in CODE_ENV_PATTERNS:
                     found_keys.update(pattern.findall(line))
 
-            if is_dockerfile or is_compose or suffix == ".sh":
+            if is_dockerfile:
+                found_keys.update(DOCKERFILE_DIRECTIVE_PATTERN.findall(line))
+                found_keys.update(INTERPOLATION_PATTERN.findall(line))
+            elif is_compose or suffix == ".sh":
                 found_keys.update(INTERPOLATION_PATTERN.findall(line))
 
             for key in found_keys:
-                if key in SYSTEM_VARS_ALLOWLIST:
+                if key in allowlist:
                     continue
                 location = f"{rel_str}:{line_num}"
                 refs.setdefault(key, [])
@@ -192,12 +353,16 @@ def scan_code_references(root: Path) -> dict[str, list[str]]:
     return refs
 
 
-def scan_compose_ports(root: Path) -> list[dict[str, Any]]:
-    """Detect duplicate host ports mapped across Docker Compose files."""
+def scan_compose_ports(
+    root: Path,
+    extra_ignored_paths: set[str],
+    check_live_ports: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Detect duplicate host ports across Compose files and optional live port collisions."""
     port_map: dict[str, list[str]] = {}
 
     for file_path in sorted(root.rglob("*")):
-        if not file_path.is_file() or is_ignored_path(file_path, root):
+        if not file_path.is_file() or is_ignored_path(file_path, root, extra_ignored_paths):
             continue
         name_lower = file_path.name.lower()
         if not ("compose" in name_lower and file_path.suffix.lower() in {".yml", ".yaml"}):
@@ -207,6 +372,8 @@ def scan_compose_ports(root: Path) -> list[dict[str, Any]]:
         lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
 
         in_services = False
+        services_indent = 0
+        service_indent: int | None = None
         current_service = "unknown"
         in_ports = False
         ports_indent = 0
@@ -218,15 +385,35 @@ def scan_compose_ports(root: Path) -> list[dict[str, Any]]:
 
             indent = len(raw_line) - len(raw_line.lstrip(" "))
 
-            if indent == 0:
-                in_services = stripped.startswith("services:")
+            if stripped == "services:" or stripped.startswith("services:"):
+                in_services = True
+                services_indent = indent
+                service_indent = None
+                in_ports = False
+                continue
+
+            if in_services and indent <= services_indent:
+                in_services = False
                 in_ports = False
                 continue
 
             if not in_services:
                 continue
 
-            if indent == 2 and stripped.endswith(":") and not stripped.startswith("-"):
+            if (
+                service_indent is None
+                and indent > services_indent
+                and stripped.endswith(":")
+                and not stripped.startswith("-")
+            ):
+                service_indent = indent
+
+            if (
+                service_indent is not None
+                and indent == service_indent
+                and stripped.endswith(":")
+                and not stripped.startswith("-")
+            ):
                 current_service = stripped[:-1].strip()
                 in_ports = False
                 continue
@@ -246,11 +433,32 @@ def scan_compose_ports(root: Path) -> list[dict[str, Any]]:
                     label = f"{rel_str} -> {current_service} ({stripped.lstrip('- ').strip()})"
                     port_map.setdefault(host_port, []).append(label)
 
-    conflicts = []
-    for host_port, mappings in sorted(port_map.items()):
-        if len(mappings) > 1:
-            conflicts.append({"host_port": host_port, "mappings": mappings})
-    return conflicts
+    conflicts = [
+        {"host_port": host_port, "mappings": mappings}
+        for host_port, mappings in sorted(port_map.items())
+        if len(mappings) > 1
+    ]
+
+    live_in_use: list[dict[str, str]] = []
+    if check_live_ports:
+        for host_port, mappings in sorted(port_map.items()):
+            if host_port.isdigit() and _is_localhost_port_open(int(host_port)):
+                live_in_use.append(
+                    {
+                        "host_port": host_port,
+                        "service": mappings[0],
+                        "reason": f"Port {host_port} is already bound by an active local process",
+                    }
+                )
+
+    return conflicts, live_in_use
+
+
+def _is_localhost_port_open(port: int) -> bool:
+    """Return True if TCP port is actively accepting connections on 127.0.0.1."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.15)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
 def _extract_host_port(port_line: str) -> str | None:
@@ -280,7 +488,7 @@ def _extract_host_port(port_line: str) -> str | None:
     return host_part if host_part else None
 
 
-def check_git_exposure(root: Path) -> list[dict[str, Any]]:
+def check_git_exposure(root: Path, extra_ignored_paths: set[str]) -> list[dict[str, Any]]:
     """Verify that all live .env* files on disk are ignored by Git and untracked."""
     exposures: list[dict[str, Any]] = []
     allowed_templates = {".env.example", ".env.template", ".env.sample"}
@@ -289,8 +497,9 @@ def check_git_exposure(root: Path) -> list[dict[str, Any]]:
         p
         for p in sorted(root.rglob(".env*"))
         if p.is_file()
-        and not is_ignored_path(p, root)
+        and not is_ignored_path(p, root, extra_ignored_paths)
         and p.name.lower() not in allowed_templates
+        and p.name.lower() != ".envghost.json"
     ]
 
     if not env_files:
@@ -369,7 +578,7 @@ def _matches_gitignore_fallback(filename: str, rules: list[str]) -> bool:
 
 
 def detect_leaked_defaults(template_entries: dict[str, str]) -> list[dict[str, str]]:
-    """Flag potential real credentials inside .env.example."""
+    """Flag potential real credentials inside .env.example via signatures and entropy."""
     leaks: list[dict[str, str]] = []
     safe_db_passwords = {"password", "pass", "secret", "root", "admin"}
 
@@ -383,33 +592,66 @@ def detect_leaked_defaults(template_entries: dict[str, str]) -> list[dict[str, s
         if val.startswith("<") and val.endswith(">"):
             continue
 
+        matched_signature = False
         for pattern, reason in SUSPICIOUS_SECRET_PATTERNS:
             if pattern.match(val):
                 leaks.append({"name": key, "reason": reason})
+                matched_signature = True
                 break
-        else:
-            uri_match = URI_CREDENTIALS_PATTERN.match(val)
-            if uri_match:
-                password = uri_match.group(1).lower()
-                if (
-                    not any(hint in password for hint in SAFE_PLACEHOLDER_HINTS)
-                    and password not in safe_db_passwords
-                ):
-                    leaks.append(
-                        {
-                            "name": key,
-                            "reason": "Database/broker URI contains non-placeholder password",
-                        }
-                    )
+        if matched_signature:
+            continue
+
+        uri_match = URI_CREDENTIALS_PATTERN.match(val)
+        if uri_match:
+            password = uri_match.group(1).lower()
+            if (
+                not any(hint in password for hint in SAFE_PLACEHOLDER_HINTS)
+                and password not in safe_db_passwords
+            ):
+                leaks.append(
+                    {
+                        "name": key,
+                        "reason": "Database/broker URI contains non-placeholder password",
+                    }
+                )
+            continue
+
+        is_sensitive_key = any(hint in key for hint in SENSITIVE_KEY_HINTS)
+        if is_sensitive_key and " " not in val and "/" not in val:
+            entropy = shannon_entropy(val)
+            if HEX_SECRET_PATTERN.match(val) and entropy >= 3.3:
+                leaks.append(
+                    {
+                        "name": key,
+                        "reason": "High-entropy hexadecimal value on sensitive key resembles a real secret",
+                    }
+                )
+            elif len(val) >= 24 and entropy >= 3.8:
+                leaks.append(
+                    {
+                        "name": key,
+                        "reason": "High-entropy value on sensitive key resembles a real secret",
+                    }
+                )
 
     return leaks
 
 
-def run_audit(root: Path) -> dict[str, Any]:
+def run_audit(
+    root: Path,
+    check_live_ports: bool = False,
+    extra_ignore_vars: set[str] | None = None,
+) -> dict[str, Any]:
     """Execute full environment audit and return structured report dictionary."""
-    template_path = root / ".env.example"
+    config = load_project_config(root)
+    template_name = str(config.get("template_file", ".env.example"))
+    template_path = root / template_name
+
+    allowlist = SYSTEM_VARS_ALLOWLIST | set(config.get("ignore_vars", [])) | (extra_ignore_vars or set())
+    extra_ignored_paths = set(config.get("ignore_paths", []))
+
     template_entries = parse_env_template(template_path)
-    code_refs = scan_code_references(root)
+    code_refs = scan_code_references(root, allowlist, extra_ignored_paths)
 
     phantom_vars = [
         {"name": key, "references": locations[:10]}
@@ -419,14 +661,27 @@ def run_audit(root: Path) -> dict[str, Any]:
 
     orphan_vars = sorted(key for key in template_entries if key not in code_refs)
 
-    port_conflicts = scan_compose_ports(root)
-    git_exposure = check_git_exposure(root)
+    local_env_path = root / ".env"
+    local_env_exists = local_env_path.is_file()
+    missing_in_local_env: list[str] = []
+    if local_env_exists:
+        local_keys = parse_env_keys_only(local_env_path)
+        missing_in_local_env = sorted(
+            key for key in template_entries if key not in local_keys and key not in allowlist
+        )
+
+    port_conflicts, live_ports_in_use = scan_compose_ports(
+        root, extra_ignored_paths, check_live_ports=check_live_ports
+    )
+    git_exposure = check_git_exposure(root, extra_ignored_paths)
     leaked_defaults = detect_leaked_defaults(template_entries)
 
     total_issues = (
         len(phantom_vars)
         + len(orphan_vars)
+        + len(missing_in_local_env)
         + len(port_conflicts)
+        + len(live_ports_in_use)
         + len(git_exposure)
         + len(leaked_defaults)
     )
@@ -434,18 +689,23 @@ def run_audit(root: Path) -> dict[str, Any]:
     return {
         "status": "clean" if total_issues == 0 else "issues_found",
         "root": str(root.resolve()),
-        "template_file": ".env.example",
+        "template_file": template_name,
         "template_exists": template_path.is_file(),
+        "local_env_exists": local_env_exists,
         "summary": {
             "phantom_count": len(phantom_vars),
             "orphan_count": len(orphan_vars),
+            "missing_local_count": len(missing_in_local_env),
             "port_conflict_count": len(port_conflicts),
+            "live_port_collision_count": len(live_ports_in_use),
             "git_exposure_count": len(git_exposure),
             "leaked_default_count": len(leaked_defaults),
         },
         "phantom_vars": phantom_vars,
         "orphan_vars": orphan_vars,
+        "missing_in_local_env": missing_in_local_env,
         "port_conflicts": port_conflicts,
+        "live_ports_in_use": live_ports_in_use,
         "git_exposure": git_exposure,
         "leaked_defaults": leaked_defaults,
     }
@@ -466,6 +726,21 @@ def main() -> int:
         default="json",
         help="Output format (default: json)",
     )
+    parser.add_argument(
+        "--check-live-ports",
+        action="store_true",
+        help="Check whether Compose host ports are currently bound on 127.0.0.1",
+    )
+    parser.add_argument(
+        "--ignore-vars",
+        default="",
+        help="Comma-separated variable names to ignore during audit",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 2 when any configuration drift or security issue is found",
+    )
     args = parser.parse_args()
 
     root = Path(args.root).resolve()
@@ -473,7 +748,12 @@ def main() -> int:
         print(json.dumps({"error": f"Directory not found: {root}"}), file=sys.stderr)
         return 1
 
-    report = run_audit(root)
+    extra_ignore = {v.strip() for v in args.ignore_vars.split(",") if v.strip()}
+    report = run_audit(
+        root,
+        check_live_ports=args.check_live_ports,
+        extra_ignore_vars=extra_ignore,
+    )
 
     if args.format == "json":
         print(json.dumps(report, indent=2))
@@ -482,10 +762,13 @@ def main() -> int:
         print(f"Env Ghost Audit ({report['root']}) -> {report['status'].upper()}")
         print(
             f"Phantom: {s['phantom_count']} | Orphan: {s['orphan_count']} | "
-            f"Ports: {s['port_conflict_count']} | Git Exposure: {s['git_exposure_count']} | "
+            f"Missing Local: {s['missing_local_count']} | Compose Ports: {s['port_conflict_count']} | "
+            f"Live Ports: {s['live_port_collision_count']} | Git Exposure: {s['git_exposure_count']} | "
             f"Leaked Defaults: {s['leaked_default_count']}"
         )
 
+    if args.strict and report["status"] != "clean":
+        return 2
     return 0
 
 
