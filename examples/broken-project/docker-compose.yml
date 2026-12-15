@@ -1,0 +1,11 @@
+services:
+  api:
+    image: node:20-alpine
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env.staging
+  worker:
+    image: node:20-alpine
+    ports:
+      - "3000:4000"

@@ -1,0 +1,10 @@
+{
+  "template_file": ".env.example",
+  "ignore_vars": [
+    "CUSTOM_RUNTIME_FLAG"
+  ],
+  "ignore_paths": [
+    "legacy",
+    "fixtures"
+  ]
+}
